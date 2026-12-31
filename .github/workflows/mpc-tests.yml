@@ -1,0 +1,26 @@
+name: Verify Mobile Discord RPC core
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "mpc/**"
+      - ".github/workflows/mpc-tests.yml"
+  pull_request:
+    paths:
+      - "mpc/**"
+      - ".github/workflows/mpc-tests.yml"
+
+jobs:
+  core-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Test configuration and IPA preparation scripts
+        run: python3 -m unittest discover -s mpc/tests -p 'test_*.py' -v
+      - name: Install GNUstep Foundation for Objective-C tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang gnustep-devel gobjc libblocksruntime-dev
+      - name: Compile and run Foundation-only core tests
+        run: bash mpc/tests/run_core_tests.sh
