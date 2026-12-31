@@ -1,0 +1,9 @@
+Package: com.dvntm.ytlite.mobile-rpc
+Name: YTLite Mobile RPC
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Maintainer: private build
+Author: private build
+Section: Tweaks
+Description: Private on-device Discord Rich Presence for YouTube Plus (YTLite)
+Depends: mobilesubstrate

@@ -1,0 +1,184 @@
+name: Build YTKACE + VolumeBoostYT + Mobile RPC IPA
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "mpc/**"
+      - ".github/workflows/ytkace-ipa.yml"
+  workflow_dispatch:
+    inputs:
+      ytkace_ipa_url:
+        description: "Official itzzace/ytkace IPA URL for YouTube 21.51.1"
+        required: true
+        default: "https://github.com/itzzace/ytkace/releases/download/v1.3.2/YTKACE_1.3.2_YouTube_21.51.1.ipa"
+        type: string
+      cydia_substrate_url:
+        description: "URL of CydiaSubstrate.framework.zip (runtime dependency of VolumeBoostYT)"
+        required: true
+        default: "https://github.com/cherjp/YTLite/releases/download/ytkace-combo-2/CydiaSubstrate.framework.zip"
+        type: string
+      discord_sdk_url:
+        description: "URL of Discord Social SDK zip archive"
+        required: true
+        default: "https://atm.rip/7b634c20dbfbc708f83b83c9a8661636.zip?download"
+        type: string
+      discord_app_id:
+        description: "Numeric Discord Application ID (Public Client enabled)"
+        required: true
+        default: "1586924003447144540"
+        type: string
+      release_tag:
+        description: "Release tag to publish the combined IPA"
+        required: true
+        default: "ytkace-rpc-fix-3"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ytkace-ipa-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and verify YTKACE combo IPA
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential fakeroot rsync curl wget perl zip unzip git file python3 libtinfo6 libplist-utils
+
+      - name: Restore Theos
+        id: theos
+        uses: actions/cache/restore@v5
+        with:
+          path: theos
+          key: theos_linux_9bc7340_test-210562a
+
+      - name: Check out Theos
+        if: ${{ steps.theos.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@v6
+        with:
+          repository: theos/theos
+          ref: 9bc73406cf80b711ef4d02c15ff1dedc4478a275
+          path: theos
+          submodules: recursive
+
+      - name: Install iOS toolchain
+        if: ${{ steps.theos.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          mkdir -p theos/toolchain
+          curl -fL https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-$(uname -m).tar.xz | tar -xJf - -C theos/toolchain/
+          test -x theos/toolchain/linux/iphone/bin/clang
+
+      - name: Download iPhoneOS SDK
+        if: ${{ steps.theos.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/theos/sdks/ sdks
+          cd sdks
+          git sparse-checkout set --no-cone iPhoneOS16.5.sdk
+          git checkout
+          mkdir -p ../theos/sdks
+          mv *.sdk ../theos/sdks/
+          cd ..
+          rm -rf sdks
+
+      - name: Download Discord Social SDK
+        shell: bash
+        env:
+          SDK_URL: ${{ inputs.discord_sdk_url }}
+          THEOS: ${{ github.workspace }}/theos
+        run: |
+          curl -fL --retry 3 --retry-delay 2 "$SDK_URL" -o discord-sdk.zip
+          test -s discord-sdk.zip
+          mkdir -p discord-sdk-unpacked
+          unzip -q discord-sdk.zip -d discord-sdk-unpacked
+          framework="$(find discord-sdk-unpacked -type d -path '*/lib/release/*/ios-arm64/discord_partner_sdk.framework' | head -n 1)"
+          if [ -z "$framework" ]; then
+            framework="$(find discord-sdk-unpacked -type d -path '*/ios-arm64/discord_partner_sdk.framework' | grep -v '/debug/' | grep -v simulator | head -n 1)"
+          fi
+          if [ -z "$framework" ]; then
+            echo "::error::Device slice ios-arm64/discord_partner_sdk.framework was not found."
+            exit 1
+          fi
+          mkdir -p "$THEOS/vendor/discord" combo_frameworks
+          rm -rf "$THEOS/vendor/discord/discord_partner_sdk.framework" combo_frameworks/discord_partner_sdk.framework
+          cp -R "$framework" "$THEOS/vendor/discord/discord_partner_sdk.framework"
+          cp -R "$framework" combo_frameworks/discord_partner_sdk.framework
+          test -f combo_frameworks/discord_partner_sdk.framework/discord_partner_sdk
+
+      - name: Build standalone Mobile Discord RPC tweak
+        shell: bash
+        run: |
+          export THEOS="$GITHUB_WORKSPACE/theos"
+          APP_ID="${{ inputs.discord_app_id }}"
+          python3 mpc/scripts/configure-discord.py --root mpc --app-id "$APP_ID"
+          make -C mpc clean package DEBUG=0 FINALPACKAGE=1 ARCHS=arm64 DISCORD_SDK_DIR="$THEOS/vendor/discord"
+          rm -rf mob_deb_x && mkdir -p mob_deb_x
+          ( cd mob_deb_x && ar x "$GITHUB_WORKSPACE"/mpc/packages/*.deb && tar -xf data.tar.* )
+          MO_PATH="$(find mob_deb_x -name 'YTLiteMobileRPC.dylib' -print -quit)"
+          test -n "$MO_PATH" && test -f "$MO_PATH"
+          cp "$MO_PATH" "$GITHUB_WORKSPACE/YTLiteMobileRPC_new.dylib"
+          file "$GITHUB_WORKSPACE/YTLiteMobileRPC_new.dylib"
+
+      - name: Build VolumeBoostYT v1.1.0 (right-edge touch fix)
+        shell: bash
+        run: |
+          export THEOS="$GITHUB_WORKSPACE/theos"
+          rm -rf vb_src
+          git clone --quiet https://github.com/VasirakCalgux/VolumeBoostYT.git vb_src
+          cd vb_src
+          git checkout 28d510fca7ccbb8c393381c982cd0f9f92978e50
+          python3 "$OLDPWD/mpc/scripts/patch_volumeboost.py" "$PWD"
+          make clean package DEBUG=0 FINALPACKAGE=1 ARCHS=arm64
+          cd "$GITHUB_WORKSPACE" && rm -rf vb_deb_x && mkdir -p vb_deb_x
+          ( cd vb_deb_x && ar x "$GITHUB_WORKSPACE"/vb_src/packages/*.deb && tar -xf data.tar.* )
+          VB_DYLIB="$(find vb_deb_x -name 'VolumeBoostYT.dylib' -print -quit)"
+          test -n "$VB_DYLIB" && test -f "$VB_DYLIB"
+          cp "$VB_DYLIB" "$GITHUB_WORKSPACE/VolumeBoostYT_new.dylib"
+          file "$GITHUB_WORKSPACE/VolumeBoostYT_new.dylib"
+
+      - name: Download YTKACE base and CydiaSubstrate.framework
+        shell: bash
+        env:
+          YTKACE_URL: ${{ inputs.ytkace_ipa_url }}
+          CS_URL: ${{ inputs.cydia_substrate_url }}
+        run: |
+          curl -fL --retry 3 --retry-delay 2 "$YTKACE_URL" -o ytkace_base.ipa
+          curl -fL --retry 3 --retry-delay 2 "$CS_URL" -o cydia_substrate.zip
+          unzip -q cydia_substrate.zip -d combo_frameworks
+          test -f combo_frameworks/CydiaSubstrate.framework/CydiaSubstrate
+
+      - name: Repack and verify combination IPA
+        shell: bash
+        run: |
+          python3 mpc/scripts/build_ytkace_combo.py \
+            --ytkace-ipa ytkace_base.ipa \
+            --mobile-rpc-dylib "$GITHUB_WORKSPACE/YTLiteMobileRPC_new.dylib" \
+            --volumeboost-dylib "$GITHUB_WORKSPACE/VolumeBoostYT_new.dylib" \
+            --frameworks-dir "$GITHUB_WORKSPACE/combo_frameworks" \
+            --discord-sdk-dir "$GITHUB_WORKSPACE/combo_frameworks" \
+            --discord-app-id "${{ inputs.discord_app_id }}" \
+            --output YTKACE_VolumeBoost_MobileRPC.ipa
+          python3 mpc/scripts/check_ipa_header.py YTKACE_VolumeBoost_MobileRPC.ipa
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" YTKACE_VolumeBoost_MobileRPC.ipa \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "YTKACE + VolumeBoostYT + Mobile Discord RPC" \
+            --notes "Built from main by the YTKACE combo workflow. Free, no-license YTKACE base (YouTube 21.51.1) + patched VolumeBoostYT v1.1.0 + standalone Mobile Discord RPC. __text verified byte-identical to official YTKACE; all @rpath dependencies verified present."
