@@ -1,0 +1,305 @@
+name: Build private Mobile Discord RPC IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Direct URL of a decrypted YouTube IPA (not a webpage)"
+        required: true
+        type: string
+      discord_app_id:
+        description: "Your private Discord Application ID (numeric; Public Client enabled, Social SDK enabled)"
+        required: true
+        type: string
+      discord_sdk_url:
+        description: "Direct URL of the official Discord Social SDK zip/xcframework archive for this app"
+        required: true
+        type: string
+      ytlite_version:
+        description: "YTLite/YouTube Plus release version"
+        required: true
+        default: "6.0.3"
+        type: string
+      ytlite_deb_url:
+        description: "Optional direct URL for a custom YTLite deb (overrides ytlite_version)"
+        required: false
+        default: ""
+        type: string
+      skip_ytlite_deb:
+        description: "Base IPA already contains YTPlus/MaxTube (do not inject ytplus.deb)"
+        required: false
+        default: false
+        type: boolean
+      display_name:
+        description: "Installed app display name"
+        required: true
+        default: "YouTube"
+        type: string
+      bundle_id:
+        description: "Installed app bundle ID"
+        required: true
+        default: "com.google.ios.youtube"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mobile-rpc-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build unsigned SideStore IPA
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Hide sensitive workflow inputs
+        uses: levibostian/action-hide-sensitive-inputs@39cfbde19b3251728d2357dd0648172d1202c1ee
+        with:
+          exclude_inputs: ipa_url,discord_app_id,discord_sdk_url,ytlite_deb_url,bundle_id,display_name
+
+      - uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential fakeroot rsync curl wget perl zip unzip git file libtinfo6 libplist-utils python3
+
+      - name: Restore Theos
+        id: theos
+        uses: actions/cache/restore@v5
+        with:
+          path: theos
+          key: theos_linux_9bc7340_test-210562a
+
+      - name: Check out Theos
+        if: ${{ steps.theos.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@v6
+        with:
+          repository: theos/theos
+          ref: 9bc73406cf80b711ef4d02c15ff1dedc4478a275
+          path: theos
+          submodules: recursive
+
+      - name: Install iOS toolchain
+        if: ${{ steps.theos.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          curl -fL https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-$(uname -m).tar.xz | tar -xJf - -C theos/toolchain/
+          test -x theos/toolchain/linux/iphone/bin/clang
+
+      - name: Download iPhoneOS SDK
+        if: ${{ steps.theos.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/theos/sdks/ sdks
+          cd sdks
+          git sparse-checkout set --no-cone iPhoneOS16.5.sdk
+          git checkout
+          mv *.sdk ../theos/sdks/
+          cd ..
+          rm -rf sdks
+
+      - name: Save Theos
+        if: ${{ steps.theos.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: theos
+          key: theos_linux_9bc7340_test-210562a
+
+      - name: Download YTLite
+        if: ${{ !inputs.skip_ytlite_deb }}
+        shell: bash
+        env:
+          VERSION: ${{ inputs.ytlite_version }}
+          CUSTOM_URL: ${{ inputs.ytlite_deb_url }}
+        run: |
+          if [ -n "$CUSTOM_URL" ]; then
+            wget "$CUSTOM_URL" --no-verbose --tries=3 --retry-connrefused -O ytplus.deb
+          else
+            wget "https://github.com/dayanch96/YTLite/releases/download/v${VERSION}/com.dvntm.ytlite_${VERSION}_iphoneos-arm.deb" \
+              --no-verbose --tries=3 --retry-connrefused -O ytplus.deb
+          fi
+          file ytplus.deb
+          test -s ytplus.deb
+
+      - name: Download Discord Social SDK
+        shell: bash
+        env:
+          SDK_URL: ${{ inputs.discord_sdk_url }}
+          THEOS: ${{ github.workspace }}/theos
+        run: |
+          curl -fL --retry 3 --retry-delay 2 "$SDK_URL" -o discord-sdk.zip
+          test -s discord-sdk.zip
+          mkdir -p discord-sdk-unpacked
+          unzip -q discord-sdk.zip -d discord-sdk-unpacked
+          # The official archive ships both lib/debug and lib/release. Embed
+          # the release build, never the large debug framework.
+          framework="$(find discord-sdk-unpacked -type d -path '*/lib/release/*/ios-arm64/discord_partner_sdk.framework' | head -n 1)"
+          if [ -z "$framework" ]; then
+            framework="$(find discord-sdk-unpacked -type d -path '*/ios-arm64/discord_partner_sdk.framework' | grep -v '/debug/' | grep -v simulator | head -n 1)"
+          fi
+          if [ -z "$framework" ]; then
+            echo "::error::Device slice ios-arm64/discord_partner_sdk.framework was not found in the SDK archive."
+            find discord-sdk-unpacked -maxdepth 4 -type d | head -n 50
+            exit 1
+          fi
+          echo "Found Discord SDK device framework: $framework"
+          file "$framework/discord_partner_sdk"
+          mkdir -p "$THEOS/vendor/discord"
+          rm -rf "$THEOS/vendor/discord/discord_partner_sdk.framework"
+          cp -R "$framework" "$THEOS/vendor/discord/discord_partner_sdk.framework"
+          test -f "$THEOS/vendor/discord/discord_partner_sdk.framework/discord_partner_sdk"
+
+      - name: Configure private Discord Application ID
+        shell: bash
+        env:
+          THEOS: ${{ github.workspace }}/theos
+          APP_ID: ${{ inputs.discord_app_id }}
+        run: |
+          python3 mpc/scripts/configure-discord.py --root mpc --app-id "$APP_ID"
+          if grep -R "discord-config_token" mpc/src; then
+            echo "::error::A placeholder was not replaced."
+            exit 1
+          fi
+          grep -R -n "discord-${APP_ID}" mpc/src
+
+      - name: Build Mobile Discord RPC tweak
+        shell: bash
+        env:
+          THEOS: ${{ github.workspace }}/theos
+        run: |
+          cd mpc
+          make clean package DEBUG=0 FINALPACKAGE=1 DISCORD_SDK_DIR="$THEOS/vendor/discord"
+          ls -l packages
+          test -n "$(find packages -name '*.deb' -type f -print -quit)"
+
+      - name: Download and validate decrypted YouTube IPA
+        shell: bash
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+        run: |
+          wget "$IPA_URL" --no-verbose --tries=3 --retry-connrefused -O youtube.ipa
+          file_type="$(file --mime-type -b youtube.ipa)"
+          echo "IPA MIME type: $file_type"
+          if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
+            echo "::error::Validation failed: downloaded file is not an IPA/ZIP (detected $file_type)."
+            exit 1
+          fi
+          unzip -tq youtube.ipa >/dev/null
+
+      - name: Clone Open in YouTube Safari extension
+        shell: bash
+        run: |
+          git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/BillyCurtis/OpenYouTubeSafariExtension
+          cd OpenYouTubeSafariExtension
+          git sparse-checkout set --no-cone OpenYouTubeSafariExtension.appex
+          git checkout
+          mv *.appex ..
+
+      - name: Install cyan IPA injector
+        shell: bash
+        run: pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/740d3716dcd98c20c000f12cdb88f1f0b2a533a4.zip
+
+      - name: Inject YTLite and Mobile Discord RPC
+        shell: bash
+        env:
+          DISPLAY_NAME: ${{ inputs.display_name }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          SKIP_YTLITE: ${{ inputs.skip_ytlite_deb }}
+        run: |
+          mo_deb="$(find mpc/packages -maxdepth 1 -name '*.deb' -type f | head -n 1)"
+          if [ -z "$mo_deb" ]; then
+            echo "::error::Mobile Discord RPC deb was not built."
+            exit 1
+          fi
+          extra=""
+          if [ "$SKIP_YTLITE" != "true" ]; then extra="ytplus.deb "; fi
+          cyan -i youtube.ipa -o YouTubePlus_MobileRPC_injected.ipa -uwef ${extra}"$mo_deb" OpenYouTubeSafariExtension.appex -n "$DISPLAY_NAME" -b "$BUNDLE_ID"
+          test -s YouTubePlus_MobileRPC_injected.ipa
+
+      - name: Patch YTLite login workaround
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import zipfile, shutil
+          src = 'YouTubePlus_MobileRPC_injected.ipa'
+          dst = 'YouTubePlus_MobileRPC_injected_patched.ipa'
+          target = 'Payload/YouTube.app/Frameworks/YTLite.dylib'
+          with zipfile.ZipFile(src) as zin:
+              names = zin.namelist()
+              assert target in names, 'YTLite.dylib was not found in the injected IPA'
+              with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zout:
+                  for item in zin.infolist():
+                      data = zin.read(item.filename)
+                      if item.filename == target:
+                          b = bytearray(data)
+                          if b[0xce9c8:0xce9cc] == bytes.fromhex('ff4302d1'):
+                              b[0xce9c8:0xce9cc] = bytes.fromhex('c0035fd6')
+                              print('patched YTLite login workaround at 0xce9c8')
+                          else:
+                              print('YTLite bytes at 0xce9c8:', b[0xce9c8:0xce9cc].hex(), '(left unchanged)')
+                          data = bytes(b)
+                      zout.writestr(item, data)
+          shutil.move(dst, src)
+          PY
+          unzip -tq YouTubePlus_MobileRPC_injected.ipa >/dev/null
+
+      - name: Embed Discord SDK and add OAuth URL scheme
+        shell: bash
+        env:
+          APP_ID: ${{ inputs.discord_app_id }}
+        run: |
+          python3 mpc/scripts/prepare_ipa.py \
+            --input YouTubePlus_MobileRPC_injected.ipa \
+            --output YouTubePlus_MobileRPC.ipa \
+            --app-id "$APP_ID" \
+            --sdk-zip discord-sdk.zip
+          unzip -tq YouTubePlus_MobileRPC.ipa >/dev/null
+
+      - name: Verify IPA manifest
+        shell: bash
+        env:
+          APP_ID: ${{ inputs.discord_app_id }}
+        run: |
+          python3 - "$APP_ID" <<'PY'
+          import plistlib, sys, zipfile
+          app_id = sys.argv[1]
+          with zipfile.ZipFile('YouTubePlus_MobileRPC.ipa') as zf:
+              names = zf.namelist()
+              app = [n for n in names if n.endswith('/Info.plist') and n.startswith('Payload/') and n.count('/') == 2][0].removesuffix('/Info.plist')
+              info = plistlib.loads(zf.read(app + '/Info.plist'))
+              schemes = [s for t in info.get('CFBundleURLTypes', []) for s in t.get('CFBundleURLSchemes', [])]
+              assert f'discord-{app_id}' in schemes, schemes
+              assert 'discord' in info.get('LSApplicationQueriesSchemes', []), info.get('LSApplicationQueriesSchemes')
+              assert app + '/Frameworks/discord_partner_sdk.framework/Info.plist' in names
+              assert app + '/Frameworks/discord_partner_sdk.framework/discord_partner_sdk' in names
+              dylibs = [n for n in names if n.endswith('.dylib')]
+              assert any(n.endswith('/YTLite.dylib') for n in dylibs), dylibs
+              assert any('YTLiteMobileRPC.dylib' in n for n in dylibs), dylibs
+              print('Verified scheme', f'discord-{app_id}')
+              print('Verified Discord SDK framework and YTLite/MobileRPC dylibs')
+              print('App prefix:', app)
+          PY
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YouTubePlus-MobileRPC-${{ github.run_number }}
+          path: YouTubePlus_MobileRPC.ipa
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Create private release with installable IPA
+        if: ${{ success() }}
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: mobile-rpc-${{ github.run_number }}
+          name: YouTube Plus Mobile RPC build ${{ github.run_number }}
+          body: |
+            Private, unsigned IPA for SideStore direct installation.
+            Install with SideStore, not LiveContainer (Discord OAuth callback URL scheme).
+            Configure the Discord app integration once from YouTube Plus settings → Discord RPC → Mobile Discord RPC.
+          files: YouTubePlus_MobileRPC.ipa
